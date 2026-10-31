@@ -4,7 +4,40 @@ import BrightnessPanel from "./components/BrightnessPanel";
 
 if (window.settings == undefined) window.settings = {}
 
-createRoot(document.getElementById("root")).render(<BrightnessPanel />)
+// Without this, a render error leaves the panel blank until the app restarts.
+// Log the real error and try rendering again on the next monitor update.
+class PanelErrorBoundary extends React.Component {
+    constructor(props) {
+        super(props)
+        this.state = { hasError: false }
+        this.retry = () => {
+            if (this.state.hasError) this.setState({ hasError: false })
+        }
+    }
+
+    static getDerivedStateFromError() {
+        return { hasError: true }
+    }
+
+    componentDidCatch(error, errorInfo) {
+        console.log(`Panel render failed: ${error?.stack || error}${errorInfo?.componentStack || ""}`)
+    }
+
+    componentDidMount() {
+        window.addEventListener("monitorsUpdated", this.retry)
+    }
+
+    componentWillUnmount() {
+        window.removeEventListener("monitorsUpdated", this.retry)
+    }
+
+    render() {
+        if (this.state.hasError) return null
+        return this.props.children
+    }
+}
+
+createRoot(document.getElementById("root")).render(<PanelErrorBoundary><BrightnessPanel /></PanelErrorBoundary>)
 
 window.updateMica = () => {
     const pos = [window.winPosition[0], window.winPosition[1]]

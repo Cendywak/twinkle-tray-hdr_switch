@@ -386,10 +386,10 @@ const BrightnessPanel = memo(function BrightnessPanel() {
             </div>
           }
           {
-            !window.settings.disableHDR && Object.values(state.monitors || {}).some(monitor => monitor.hdrSupported) &&
+            !window.settings.disableHDR && Object.values(state.monitors || {}).some(monitor => monitor?.hdrSupported) &&
             <div
               title={T.t("PANEL_BUTTON_TOGGLE_HDR")}
-              data-active={Object.values(state.monitors || {}).some(monitor => monitor.hdr === "active")}
+              data-active={Object.values(state.monitors || {}).some(monitor => monitor?.hdr === "active")}
               onClick={window.toggleHDR}
               className="hdr">
               HDR
