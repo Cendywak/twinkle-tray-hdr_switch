@@ -156,7 +156,7 @@ function vcpStr(code) {
 // Handles WMI + DDC/CI activity
 
 const monitorCommandsThatMutateWorkerState = new Set([
-  "brightness", "sdr", "gamma", "vcp", "getVCP", "flushvcp", "settings",
+  "brightness", "sdr", "gamma", "setHDR", "vcp", "getVCP", "flushvcp", "settings",
   "ddcBrightnessVCPs", "localization", "wmi-bridge-ok"
 ])
 const monitorCommandsRequiredBeforeRefresh = new Set([
@@ -3709,6 +3709,19 @@ ipcMain.on('apply-last-known-monitors', () => { setKnownBrightness() })
 
 ipcMain.on('sleep-displays', () => sleepDisplays(settings.sleepAction, 1000))
 ipcMain.on('sleep-display', (e, hwid) => turnOffDisplayDDC(hwid, true))
+ipcMain.on('toggle-hdr', async () => {
+  // Turn HDR off if any display has it on, otherwise turn it on everywhere
+  const enabled = !Object.values(monitors || {}).some(monitor => monitor?.hdr === "active")
+  await monitorsThread.send({
+    type: "setHDR",
+    enabled
+  })
+  // Give Windows a moment to switch modes before reading the new state
+  await Utils.wait(1000)
+  refreshMonitors(false, true).then(() => {
+    sendToAllWindows('monitors-updated', monitors)
+  })
+})
 ipcMain.on('set-volume', (e, values) => {
   if (!Number.isInteger(values.value) || values.value < 0 || values.value > 0xFFFF) return
   setRecentlyInteracted(true)

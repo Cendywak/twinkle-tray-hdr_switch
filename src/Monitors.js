@@ -210,6 +210,8 @@ async function handleMonitorMessage(data) {
             setBrightness(data.brightness, data.id)
         }  else if (data.type === "sdr") {
             setSDRBrightness(data.brightness, data.id)
+        } else if (data.type === "setHDR") {
+            setHDR(data.enabled)
         } else if (data.type === "gamma") {
             setGammaBrightness(data.brightness, data.id)
         } else if (data.type === "settings") {
@@ -1193,7 +1195,8 @@ getHDRDisplays = async (monitors) => {
                 hwid,
                 sdrNits: display.nits,
                 sdrLevel: parseInt((display.nits - 80) / 4),
-                hdr: (display.hdrActive ? "active" : display.hdrEnabled ? "supported" : "unsupported")
+                hdr: (display.hdrActive ? "active" : display.hdrEnabled ? "supported" : "unsupported"),
+                hdrSupported: display.hdrSupported
             }
 
             if(display.name) {
@@ -1731,6 +1734,22 @@ function setSDRBrightness(brightness, id) {
         return hdr.setSDRBrightness(id, (brightness * 0.01 * 400) + 80)
     } catch(e) {
         console.log(`Couldn't update SDR brightness! [${id}]`, e);
+        return false
+    }
+}
+
+// Turns HDR on or off for every display that supports it
+function setHDR(enabled) {
+    if(settings.disableHDR) return false;
+    try {
+        for(const display of hdr.getDisplays()) {
+            if(!display.hdrSupported) continue;
+            console.log("hdr", enabled, display.path)
+            hdr.setHDR(display.path, enabled)
+        }
+        return true
+    } catch(e) {
+        console.log(`Couldn't update HDR state!`, e);
         return false
     }
 }

@@ -18,8 +18,23 @@ enum DISPLAYCONFIG_DEVICE_INFO_TYPE_INTERNAL {
 // this builds with older SDKs; on older Windows the call simply fails and
 // the legacy path is used.
 enum {
-    TT_DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 = 15
+    TT_DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 = 15,
+    TT_DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE = 16
 };
+
+// DISPLAYCONFIG_SET_HDR_STATE (Windows 11 24H2+) turns HDR on or off
+// without touching Auto Color Management. Older Windows uses
+// DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE instead.
+typedef struct _TT_DISPLAYCONFIG_SET_HDR_STATE {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    union {
+        struct {
+            UINT32 enableHdr : 1;
+            UINT32 reserved : 31;
+        };
+        UINT32 value;
+    };
+} TT_DISPLAYCONFIG_SET_HDR_STATE;
 
 typedef enum _TT_DISPLAYCONFIG_ADVANCED_COLOR_MODE {
     TT_DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR = 0,
@@ -76,7 +91,30 @@ struct Display {
     boolean hdrActive;
     DISPLAYCONFIG_PATH_INFO target;
     int bits;
+    bool hasColorInfo2;
 };
+
+LONG pathSetHDR(DISPLAYCONFIG_PATH_INFO path, bool enabled, bool useHdrState) {
+    if (useHdrState) {
+        TT_DISPLAYCONFIG_SET_HDR_STATE hdrState = {};
+        hdrState.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE) TT_DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE;
+        hdrState.header.size = sizeof(hdrState);
+        hdrState.header.adapterId = path.targetInfo.adapterId;
+        hdrState.header.id = path.targetInfo.id;
+        hdrState.enableHdr = enabled ? 1 : 0;
+
+        return DisplayConfigSetDeviceInfo(&hdrState.header);
+    }
+
+    DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE colorState = {};
+    colorState.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+    colorState.header.size = sizeof(colorState);
+    colorState.header.adapterId = path.targetInfo.adapterId;
+    colorState.header.id = path.targetInfo.id;
+    colorState.enableAdvancedColor = enabled ? 1 : 0;
+
+    return DisplayConfigSetDeviceInfo(&colorState.header);
+}
 
 std::string wcharToString(const wchar_t* wstr) {
     try {
@@ -208,6 +246,7 @@ std::map<std::string, Display> getDisplays() {
 
       result = DisplayConfigGetDeviceInfo(&hdrInfo2.header);
 
+      newDisplay.hasColorInfo2 = (result == ERROR_SUCCESS);
       if (result == ERROR_SUCCESS) {
         newDisplay.hdrSupported = hdrInfo2.highDynamicRangeSupported;
         newDisplay.hdrEnabled = hdrInfo2.highDynamicRangeUserEnabled;
@@ -300,9 +339,35 @@ Napi::Boolean nodeSetSDRBrightness(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(info.Env(), result);
 }
 
+Napi::Boolean nodeSetHDR(const Napi::CallbackInfo& info) {
+    if(info.Length() != 2) {
+        fprintf(stderr, "Invalid number of parameters.\n");
+        return Napi::Boolean::New(info.Env(), false);
+    }
+    Napi::String path = info[0].As<Napi::String>();
+    bool enabled = info[1].As<Napi::Boolean>();
+
+    std::map<std::string, Display> displays = getDisplays();
+
+    boolean result = false;
+    for (auto& display : displays) {
+        if(display.second.path == (std::string)path) {
+            LONG setResult = pathSetHDR(display.second.target, enabled, display.second.hasColorInfo2);
+            if (setResult != ERROR_SUCCESS) {
+                fprintf(stderr, "Error on DisplayConfigSetDeviceInfo for HDR state\n");
+            }
+            result = (setResult == ERROR_SUCCESS);
+            break;
+        }
+    }
+
+    return Napi::Boolean::New(info.Env(), result);
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set(Napi::String::New(env, "getDisplays"), Napi::Function::New(env, nodeGetDisplays));
     exports.Set(Napi::String::New(env, "setSDRBrightness"), Napi::Function::New(env, nodeSetSDRBrightness));
+    exports.Set(Napi::String::New(env, "setHDR"), Napi::Function::New(env, nodeSetHDR));
     return exports;
 }
 

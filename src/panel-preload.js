@@ -176,6 +176,10 @@ function turnOffDisplays() {
     }, 111)
 }
 
+function toggleHDR() {
+    ipc.send('toggle-hdr')
+}
+
 function installUpdate() {
     ipc.send('get-update', window.latestVersion)
     ipc.send('clear-update', window.latestVersion.version)
@@ -441,6 +445,7 @@ window.sendHeight = sendHeight
 window.panelAnimationDone = panelAnimationDone
 window.setPanelVisibility = setPanelVisibility
 window.turnOffDisplays = turnOffDisplays
+window.toggleHDR = toggleHDR
 window.allMonitors = []
 window.lastUpdate = Date.now()
 window.showPanel = false
