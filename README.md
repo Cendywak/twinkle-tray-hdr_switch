@@ -9,6 +9,21 @@ Twinkle Tray enables brightness control on external displays in Windows 10 & 11.
 
 <img src="https://raw.githubusercontent.com/xanderfrangos/twinkle-tray/gh-pages/assets/img/tt-screenshot-w11.jpg" alt="Win 10 brightness slider" />
 
+## Apple Home display-off switch (this fork, Windows x64)
+
+This build retains the HDR controls and adds an optional **Twinkle Off** switch. HomeKit is disabled by default. The accessory runs inside Twinkle Tray while the PC is awake.
+
+1. Right-click the tray icon and choose **Apple Home (HomeKit)**.
+2. Select a DDC/CI display and try **Standby (4)** first. **Power off (5)** may require the physical power button to wake the display. Only **Follow tray button** targets all screens.
+3. Enable HomeKit on a trusted home network. On an iPhone on the same LAN, open **Home → + → Add Accessory** and scan the code or enter the displayed PIN. This is a software accessory and Home may show an uncertified accessory warning.
+4. Tap **Twinkle Off** to request display-off. The switch resets after a second. Its state does not report physical power. A reset or an Off write never wakes the monitor.
+
+Close the pairing window and keep the tray app running. Disable HomeKit to change displays without losing pairings. For a fresh pairing, remove the accessory in Home, then use **Reset pairing** in Twinkle Tray. Keep the files under the app's user data directory (`AppleHome`) private. Never share a setup code, QR screenshot or pairing store.
+
+Discovery uses mDNS (UDP 5353) and the accessory listens on TCP 51839. If discovery fails, check local firewall permissions for the private network, client isolation and port conflicts. Stop any previous standalone bridge first. Do not forward these ports on the router.
+
+**中文快速使用**  右键托盘图标 → Apple 家庭（HomeKit）→ 选中显示器 → 启用 HomeKit。用同一局域网的 iPhone 打开「家庭」→ ＋ → 添加配件，扫描窗口里的二维码。配对后点一下 Twinkle Off 就能发出关屏指令，电脑继续运行。建议先试待机（4），关机（5）可能需要按显示器实体电源键才能再开机。
+
 ## Features
 - Adds brightness sliders to the system tray, similar to the built-in Windows volume flyout.
 - Seamlessly blends in with Windows 10 and Windows 11. Uses your Personalization settings to match your taskbar.
@@ -123,7 +138,9 @@ If you wish to run a development build of Twinkly Tray:
 
 - Download or clone.
 - Install the build tools for [`node-gyp`](https://github.com/nodejs/node-gyp#installation), if not already installed. You may already have these from installing NodeJS.
+- For this fork's x64 builds, install Go 1.25.6 or newer and a 64-bit MinGW-w64 GCC on PATH. The Windows x64 packaging hook builds the DLL from `native/homekit`. ARM64 builds skip HomeKit.
 - Run `npm install`.
+- For development with HomeKit, run `npm run homekit:build` before `npm start`. Run `npm run test:homekit` and, in `native/homekit`, `go test ./...` to exercise the switch without hardware.
 - Run `npm run build` to build an executable or `npm start` to run a development build.
 
 *Note: Twinkle Tray must be built on Windows.*

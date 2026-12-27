@@ -3530,7 +3530,7 @@ function setRecentlyInteracted(hasInteracted) {
 }
 
 let sleepTimeout
-function sleepDisplays(mode = "ps", delayMS = 333) {
+function sleepDisplays(mode = "ps", delayMS = 333, canSend = () => true) {
   try {
     if(sleepTimeout) clearTimeout(sleepTimeout);
     sleepTimeout = setTimeout(async () => {
@@ -3538,11 +3538,11 @@ function sleepDisplays(mode = "ps", delayMS = 333) {
       if (mode === "ddcci" || mode === "ps_ddcci") {
         for (let monitorID in monitors) {
           const monitor = monitors[monitorID]
-          await turnOffDisplayDDC(monitor.hwid.join("#"))
+          await turnOffDisplayDDC(monitor.hwid.join("#"), false, undefined, canSend)
         }
       }
 
-      if (mode === "ps" || mode === "ps_ddcci") {
+      if ((mode === "ps" || mode === "ps_ddcci") && canSend()) {
         exec(`powershell.exe -NoProfile (Add-Type '[DllImport(\\"user32.dll\\")]^public static extern int PostMessage(int hWnd, int hMsg, int wParam, int lParam);' -Name a -Pas)::PostMessage(0xFFFF,0x0112,0xF170,0x0002)`)
       }
       sleepTimeout = false
@@ -3553,10 +3553,12 @@ function sleepDisplays(mode = "ps", delayMS = 333) {
   }
 }
 
-async function turnOffDisplayDDC(hwid, toggle = false) {
+async function turnOffDisplayDDC(hwid, toggle = false, powerOverride, canSend = () => true) {
   try {
     await waitForMonitorWorkerIdle()
-    const offVal = parseInt(settings.ddcPowerOffValue)
+    // A remote request may have expired, been disabled, or lost its display during refresh.
+    if (!canSend()) return false
+    const offVal = parseInt(powerOverride ?? settings.ddcPowerOffValue)
     if (toggle) {
       const currentValue = await getVCP(hwid, 0xD6)
       if (currentValue > 1) {
@@ -3570,23 +3572,16 @@ async function turnOffDisplayDDC(hwid, toggle = false) {
       }
     }
     if (offVal === 4 || offVal === 6) {
-      monitorsThread.send({
-        type: "vcp",
-        monitor: hwid,
-        code: 0xD6,
-        value: 4
-      })
+      const sent = monitorsThread.send({ type: "vcp", monitor: hwid, code: 0xD6, value: 4 })
+      if (offVal === 4) return sent
     }
     if (offVal === 5 || offVal === 6) {
-      monitorsThread.send({
-        type: "vcp",
-        monitor: hwid,
-        code: 0xD6,
-        value: 5
-      })
+      return monitorsThread.send({ type: "vcp", monitor: hwid, code: 0xD6, value: 5 })
     }
+    return false
   } catch (e) {
     console.log("turnOffDisplayDDC failed", e)
+    return false
   }
 }
 
@@ -4524,11 +4519,22 @@ if(isDev) {
   require("./parcelAPI")("dev", 1)
 }
 
+const appleHome = process.platform === "win32" && process.arch === "x64" ? require("./homekit")({
+  monitors: () => monitors,
+  settings: () => settings,
+  available: () => !isAppQuitting && !isWindowsUserIdle && monitorsThreadReady &&
+    monitorsThreadReal?.connected && monitorsThreadReal.exitCode === null,
+  off: turnOffDisplayDDC,
+  sleep: sleepDisplays,
+  translate: key => T.t("HOMEKIT_" + key)
+}) : null
+
 app.on("ready", async () => {
   await getAllLanguages()
   await getThemeRegistry()
   //readSettings()
   getLocalization()
+  appleHome?.restore()
   showIntro()
   createPanel(false, true)
 
@@ -4646,6 +4652,7 @@ function setTrayMenu() {
     getProfilesMenuItem(),
     getPausableSeparatorMenuItem(),
     { label: T.t("GENERIC_REFRESH_DISPLAYS"), type: 'normal', click: () => refreshMonitors(true, true) },
+    ...(appleHome ? [{ label: T.t("HOMEKIT_MENU"), type: 'normal', click: appleHome.show }] : []),
     { label: T.t("GENERIC_SETTINGS"), type: 'normal', click: createSettings },
     { type: 'separator' },
     getDebugTrayMenuItems(),

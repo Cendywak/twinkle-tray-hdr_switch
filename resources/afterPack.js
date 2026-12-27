@@ -21,4 +21,11 @@ exports.default = async function(context) {
             console.log(`  • afterPack couldn't remove ${file}`, e)
         }
     }
+
+    if (context.electronPlatformName === "win32" && context.arch === require("electron-builder").Arch.x64) {
+        const resources = path.join(context.appOutDir, "resources")
+        const addon = path.join(resources, "app.asar.unpacked", "node_modules", "koffi", "build", "koffi", "win32_x64", "koffi.node")
+        fs.accessSync(addon)
+        require("./build-homekit")(path.join(resources, "homekit"))
+    }
 }

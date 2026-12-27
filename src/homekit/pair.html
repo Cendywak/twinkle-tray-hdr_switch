@@ -1,0 +1,39 @@
+<!doctype html><html lang="en"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'self'; style-src 'self'">
+<title>Twinkle Tray · HomeKit</title>
+<link rel="stylesheet" href="./style.css"><script defer src="./pair.js"></script>
+</head><body>
+<header>
+<svg class="brand" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.1"><path d="M6 19 20 7l14 12M10 17v15h20V17"/><path d="M20 15q0 8-7 8 7 0 7 7 0-7 7-7-7 0-7-8" fill="currentColor" stroke-width=".5"/></svg>
+<div><div class="kicker">TWINKLE TRAY</div><h1 data-i18n="TITLE"></h1></div>
+<div id="status" role="status">…</div></header>
+<main>
+<section class="left">
+<h2 data-i18n="HEADING"></h2>
+<p data-i18n="INTRO"></p>
+<label for="target" data-i18n="TARGET"></label>
+<select id="target"></select>
+<label for="power" data-i18n="POWER"></label>
+<select id="power"><option value="4" data-i18n="STANDBY"></option><option value="5" data-i18n="POWER_OFF"></option></select>
+<div id="hint" class="small"></div>
+<button class="main" id="toggle" disabled data-i18n="ENABLE"></button>
+</section>
+<section class="right">
+<div id="pair" hidden>
+<img id="qr" alt="HomeKit QR" width="195" height="195">
+<div id="pin"></div>
+<h3 data-i18n="ADD"></h3>
+<p data-i18n="SCAN"></p>
+</div>
+<div id="info">
+<svg viewBox="0 0 124 104" class="display" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round">
+<rect x="10" y="12" width="104" height="67" rx="9"/><path d="M62 79v13M41 93h42"/>
+<g id="moon"><path d="M73 55A18 18 0 0 1 57 29a17.5 17.5 0 1 0 21 25Z" fill="currentColor" stroke-width="2"/><path d="M76 28v11m-5.5-5.5h11"/></g>
+<path id="tick" d="m43 45 12 12 25-25" stroke-width="5" />
+</svg>
+<h2 id="title"></h2><p id="desc"></p>
+</div>
+</section></main>
+<footer><div id="message" aria-live="polite" data-i18n="TRUST"></div><button id="forget" hidden data-i18n="FORGET"></button></footer>
+</body></html>
