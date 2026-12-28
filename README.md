@@ -20,7 +20,7 @@ This build retains the HDR controls and adds an optional **Twinkle Off** switch.
 
 Close the pairing window and keep the tray app running. Disable HomeKit to change displays without losing pairings. For a fresh pairing, remove the accessory in Home, then use **Reset pairing** in Twinkle Tray. Keep the files under the app's user data directory (`AppleHome`) private. Never share a setup code, QR screenshot or pairing store.
 
-Discovery uses mDNS (UDP 5353) and the accessory listens on TCP 51839. If discovery fails, check local firewall permissions for the private network, client isolation and port conflicts. Stop any previous standalone bridge first. Do not forward these ports on the router.
+Discovery uses mDNS (UDP 5353). The accessory prefers TCP 51839 and falls back to a free port advertised over mDNS if that port is taken. Each PC gets its own accessory name and serial number. If discovery fails, check local firewall permissions for the private network and client isolation. Stop any previous standalone bridge first. Do not forward these ports on the router.
 
 **中文快速使用**  右键托盘图标 → Apple 家庭（HomeKit）→ 选中显示器 → 启用 HomeKit。用同一局域网的 iPhone 打开「家庭」→ ＋ → 添加配件，扫描窗口里的二维码。配对后点一下 Twinkle Off 就能发出关屏指令，电脑继续运行。建议先试待机（4），关机（5）可能需要按显示器实体电源键才能再开机。
 

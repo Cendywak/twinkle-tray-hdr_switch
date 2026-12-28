@@ -13,6 +13,8 @@ import (
 	"github.com/brutella/hap"
 )
 
+const pressBudget = 3 * time.Second
+
 type pairPage struct {
 	Code  string `json:"code"`
 	Image string `json:"image"`
@@ -25,6 +27,7 @@ type session struct {
 	since    time.Time
 	stopping bool
 	press    time.Time
+	identity accessoryIdentity
 }
 
 var mu sync.Mutex
@@ -42,8 +45,30 @@ func (r *session) push() error {
 	return nil
 }
 
+func cString(value *C.char) string {
+	if value == nil {
+		return ""
+	}
+	return C.GoString(value)
+}
+
+func remainingPressMS(pressed time.Time) int {
+	if pressed.IsZero() {
+		return 0
+	}
+	left := pressBudget - time.Since(pressed)
+	if left <= 0 {
+		return 0
+	}
+	ms := int(left.Milliseconds())
+	if ms < 1 {
+		return 0
+	}
+	return ms
+}
+
 //export TTStart
-func TTStart(root *C.char) C.int {
+func TTStart(root *C.char, name *C.char, serial *C.char, port C.int) C.int {
 	if root == nil {
 		return 0
 	}
@@ -54,7 +79,11 @@ func TTStart(root *C.char) C.int {
 		return 0
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &session{cancel: cancel, since: time.Now()}
+	r := &session{
+		cancel:   cancel,
+		since:    time.Now(),
+		identity: identityFromArgs(cString(name), cString(serial), int(port)),
+	}
 	current = r
 	problem = ""
 	go func() {
@@ -93,10 +122,7 @@ func TTNext() C.int {
 	}
 	t := current.press
 	current.press = time.Time{}
-	if time.Since(t) > 3*time.Second {
-		return 0
-	}
-	return 1
+	return C.int(remainingPressMS(t))
 }
 
 type snapshot struct {

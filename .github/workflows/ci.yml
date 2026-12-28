@@ -6,6 +6,41 @@ env:
  BRANCH_NAME: ${{ github.head_ref || github.ref_name }} 
 
 jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        name: Read repository
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: native/homekit/go.mod
+
+      - name: Install JavaScript dependencies
+        run: npm i --ignore-scripts
+
+      - name: Run JavaScript tests
+        run: npm test
+
+      - name: Run HomeKit JavaScript tests
+        run: npm run test:homekit
+
+      - name: Run Go tests
+        working-directory: native/homekit
+        run: go test ./...
+
+      - name: Vet Go sources
+        working-directory: native/homekit
+        run: go vet ./...
+
   build:
     name: Build all
     runs-on: windows-2025

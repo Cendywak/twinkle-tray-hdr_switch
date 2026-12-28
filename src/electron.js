@@ -208,7 +208,7 @@ async function flushQueuedMonitorCommands(beforeRefresh = false) {
         command.resolve()
         continue
       }
-      const sent = await monitorsThread.sendNow(command.data)
+      const sent = await monitorsThread.sendNow(command.data, command.canSend)
       command.resolve(sent !== false)
     }
   } catch (error) {
@@ -235,16 +235,19 @@ function queuedCommandTargetsCurrentMonitor(data) {
 }
 
 let monitorsThread = {
-  sendNow: async function (data) {
+  sendNow: async function (data, canSend) {
     try {
       if (!(monitorsThreadReal?.connected && monitorsThreadReal?.exitCode === null)) {
         startMonitorThread()
         while(!monitorsThreadReady) {
+          if (canSend && !canSend()) return false
           await Utils.wait(50)
         }
       }
       if(!monitorsThreadReady) throw("Thread not ready!");
       if(!(monitorsThreadReal?.connected && monitorsThreadReal?.exitCode === null)) throw("Thread not available!");
+      // Revalidate a remote action after any refresh or worker restart.
+      if (canSend && !canSend()) return false
       monitorsThreadReal.send(data)
       return true
     } catch (e) {
@@ -252,13 +255,13 @@ let monitorsThread = {
       return false
     }
   },
-  send: function (data) {
+  send: function (data, canSend) {
     if (monitorCommandsThatMutateWorkerState.has(data.type) && monitorWorkerHasExclusiveWork()) {
       return new Promise((resolve, reject) => {
-        queuedMonitorCommands.push({ data, resolve, reject, generation: monitorRefreshGeneration })
+        queuedMonitorCommands.push({ data, canSend, resolve, reject, generation: monitorRefreshGeneration })
       })
     }
-    return this.sendNow(data)
+    return this.sendNow(data, canSend)
   },
   once: function (message, callback) {
     try {
@@ -3529,31 +3532,93 @@ function setRecentlyInteracted(hasInteracted) {
 
 }
 
-let sleepTimeout
-function sleepDisplays(mode = "ps", delayMS = 333, canSend = () => true) {
-  try {
-    if(sleepTimeout) clearTimeout(sleepTimeout);
-    sleepTimeout = setTimeout(async () => {
-      //startIdleCheckShort()
-      if (mode === "ddcci" || mode === "ps_ddcci") {
-        for (let monitorID in monitors) {
-          const monitor = monitors[monitorID]
-          await turnOffDisplayDDC(monitor.hwid.join("#"), false, undefined, canSend)
-        }
-      }
+let sleepTimeout, sleepPending
+let vcpWriteSeq = 0
 
-      if ((mode === "ps" || mode === "ps_ddcci") && canSend()) {
-        exec(`powershell.exe -NoProfile (Add-Type '[DllImport(\\"user32.dll\\")]^public static extern int PostMessage(int hWnd, int hMsg, int wParam, int lParam);' -Name a -Pas)::PostMessage(0xFFFF,0x0112,0xF170,0x0002)`)
-      }
-      sleepTimeout = false
-    }, delayMS)
+function waitForVCPWrite(requestId, timeoutMS = 4000) {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      monitorsEventEmitter.removeListener(`vcp::${requestId}`, onResult)
+      resolve(false)
+    }, timeoutMS)
+    function onResult(data) {
+      clearTimeout(timer)
+      resolve(data?.ok === true)
+    }
+    monitorsEventEmitter.once(`vcp::${requestId}`, onResult)
+  })
+}
+
+async function writePowerVCP(hwid, value, canSend, expiresAt) {
+  const requestId = `${++vcpWriteSeq}`
+  const result = waitForVCPWrite(requestId)
+  const sent = await monitorsThread.send({ type: "vcp", monitor: hwid, code: 0xD6, value, requestId, expiresAt }, canSend)
+  if (!sent) {
+    monitorsEventEmitter.emit(`vcp::${requestId}`, { ok: false, requestId })
+    return false
+  }
+  return await result
+}
+
+function sleepDisplays(mode = "ps", delayMS = 333, canSend = () => true, expiresAt) {
+  try {
+    if(sleepTimeout) {
+      clearTimeout(sleepTimeout)
+      sleepPending?.(false)
+    }
+    return new Promise(resolve => {
+      sleepPending = resolve
+      sleepTimeout = setTimeout(async () => {
+        sleepTimeout = false
+        const done = sleepPending
+        sleepPending = null
+        try {
+          //startIdleCheckShort()
+          if (!canSend()) {
+            done(false)
+            return
+          }
+          let attempted = false, ok = true
+          if (mode === "ddcci" || mode === "ps_ddcci") {
+            for (let monitorID in monitors) {
+              attempted = true
+              const monitor = monitors[monitorID]
+              const sent = await turnOffDisplayDDC(monitor.hwid.join("#"), false, undefined, canSend, expiresAt)
+              if (!sent) ok = false
+            }
+          }
+
+          if (mode === "ps" || mode === "ps_ddcci") {
+            attempted = true
+            if (canSend()) {
+              const command = `powershell.exe -NoProfile -NonInteractive (Add-Type '[DllImport(\\"user32.dll\\")]^public static extern int PostMessage(int hWnd, int hMsg, int wParam, int lParam);' -Name a -Pas)::PostMessage(0xFFFF,0x0112,0xF170,0x0002)`
+              const posted = await new Promise(resolve => {
+                exec(command, { windowsHide: true, timeout: 5000 }, (error, stdout) => {
+                  // PostMessage returns a nonzero BOOL when the message was queued.
+                  const result = Number(stdout)
+                  resolve(!error && Number.isInteger(result) && result !== 0)
+                })
+              })
+              if (!posted) ok = false
+            } else {
+              ok = false
+            }
+          }
+          done(attempted && ok)
+        } catch (e) {
+          console.log(e)
+          done(false)
+        }
+      }, delayMS)
+    })
 
   } catch (e) {
     console.log(e)
+    return Promise.resolve(false)
   }
 }
 
-async function turnOffDisplayDDC(hwid, toggle = false, powerOverride, canSend = () => true) {
+async function turnOffDisplayDDC(hwid, toggle = false, powerOverride, canSend = () => true, expiresAt) {
   try {
     await waitForMonitorWorkerIdle()
     // A remote request may have expired, been disabled, or lost its display during refresh.
@@ -3571,12 +3636,13 @@ async function turnOffDisplayDDC(hwid, toggle = false, powerOverride, canSend = 
         return true
       }
     }
-    if (offVal === 4 || offVal === 6) {
-      const sent = monitorsThread.send({ type: "vcp", monitor: hwid, code: 0xD6, value: 4 })
-      if (offVal === 4) return sent
-    }
-    if (offVal === 5 || offVal === 6) {
-      return monitorsThread.send({ type: "vcp", monitor: hwid, code: 0xD6, value: 5 })
+    if (offVal === 4 || offVal === 5) return await writePowerVCP(hwid, offVal, canSend, expiresAt)
+    if (offVal === 6) {
+      // Combined mode is a fallback: some panels accept only 4 or only 5.
+      const sent4 = await writePowerVCP(hwid, 4, canSend, expiresAt)
+      if (!canSend()) return sent4
+      const sent5 = await writePowerVCP(hwid, 5, canSend, expiresAt)
+      return sent4 || sent5
     }
     return false
   } catch (e) {
