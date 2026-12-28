@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -16,10 +17,38 @@ import (
 	qr "github.com/skip2/go-qrcode"
 )
 
-const deviceName = "Twinkle Off"
+const defaultDeviceName = "Twinkle Off"
+const defaultSerial = "TT-HK-01"
+const defaultPort = 51839
 
-func newSwitch(send func() error) *accessory.Switch {
-	a := accessory.NewSwitch(accessory.Info{Name: deviceName, Manufacturer: "Twinkle Tray", Model: "Monitor Button", SerialNumber: "TT-HK-01", Firmware: "1.0.0"})
+type accessoryIdentity struct {
+	Name   string
+	Serial string
+	Port   int
+}
+
+func identityFromArgs(name, serial string, port int) accessoryIdentity {
+	id := accessoryIdentity{Name: defaultDeviceName, Serial: defaultSerial, Port: defaultPort}
+	if value := strings.TrimSpace(name); value != "" {
+		id.Name = value
+	}
+	if value := strings.TrimSpace(serial); value != "" {
+		id.Serial = value
+	}
+	if port > 0 && port < 65536 {
+		id.Port = port
+	}
+	return id
+}
+
+func newSwitch(send func() error, id accessoryIdentity) *accessory.Switch {
+	a := accessory.NewSwitch(accessory.Info{
+		Name:         id.Name,
+		Manufacturer: "Twinkle Tray",
+		Model:        "Monitor Button",
+		SerialNumber: id.Serial,
+		Firmware:     "1.0.0",
+	})
 	on := a.Switch.On
 	on.OnSetRemoteValue(func(v bool) error {
 		if !v {
@@ -35,15 +64,15 @@ func newSwitch(send func() error) *accessory.Switch {
 	return a
 }
 
-func newServer(dir string, send func() error) (*hap.Server, error) {
+func newServer(dir string, send func() error, id accessoryIdentity) (*hap.Server, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	s, err := hap.NewServer(hap.NewFsStore(dir), newSwitch(send).A)
+	s, err := hap.NewServer(hap.NewFsStore(dir), newSwitch(send, id).A)
 	if err != nil {
 		return nil, err
 	}
-	s.Addr = ":51839"
+	s.Addr = listenAddr(id.Port)
 	// A fresh code is displayed on each unpaired launch. Existing pairings use the persistent HAP store.
 	for {
 		n, err := rand.Int(rand.Reader, big.NewInt(100000000))
@@ -57,6 +86,33 @@ func newServer(dir string, send func() error) (*hap.Server, error) {
 	}
 	s.SetupId = strings.ToUpper(rand.Text()[:4])
 	return s, nil
+}
+
+func listenAddr(port int) string {
+	if port <= 0 || port >= 65536 {
+		port = defaultPort
+	}
+	return fmt.Sprintf(":%d", port)
+}
+
+func pickListenAddr(preferred string) (string, error) {
+	if preferred == "" {
+		preferred = listenAddr(defaultPort)
+	}
+	ln, err := net.Listen("tcp", preferred)
+	if err != nil {
+		ln, err = net.Listen("tcp", ":0")
+		if err != nil {
+			return "", err
+		}
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	_, port, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil {
+		return "", splitErr
+	}
+	return ":" + port, nil
 }
 
 func uri(s *hap.Server) string {
@@ -73,10 +129,15 @@ func serve(ctx context.Context, dir string, run *session) (err error) {
 			err = fmt.Errorf("HomeKit: %v", v)
 		}
 	}()
-	s, err := newServer(dir, run.push)
+	s, err := newServer(dir, run.push, run.identity)
 	if err != nil {
 		return err
 	}
+	addr, err := pickListenAddr(s.Addr)
+	if err != nil {
+		return err
+	}
+	s.Addr = addr
 	png, err := qr.Encode(uri(s), qr.Medium, 396)
 	if err != nil {
 		return err

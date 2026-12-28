@@ -1,8 +1,8 @@
 'use strict'
 const { app, BrowserWindow, ipcMain, dialog } = require('electron')
 const path = require('node:path')
-const { pathToFileURL } = require('node:url')
 const { controller } = require('./service')
+const { isTrustedPairingURL } = require('./sender')
 
 module.exports = function attach(controls) {
   const t = controls.translate
@@ -35,7 +35,7 @@ module.exports = function attach(controls) {
   }
   ipcMain.handle('twinkle:apple-home', async (e, action, selection) => {
     if (!win || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame ||
-      e.senderFrame.url !== pathToFileURL(page).href) throw new Error('Invalid Apple Home window')
+      !isTrustedPairingURL(e.senderFrame.url, page)) throw new Error('Invalid Apple Home window')
     if (action === 'labels') return labels()
     if (action === 'status') return service.status()
     if (action === 'forget') {

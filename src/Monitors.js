@@ -264,7 +264,16 @@ async function handleMonitorMessage(data) {
         } else if (data.type === "localization") {
             localization = data.localization
         } else if (data.type === "vcp") {
-            setVCP(data.monitor, data.code, data.value)
+            if (data.requestId != null) {
+                const ok = await setVCP(data.monitor, data.code, data.value)
+                process.send({
+                    type: `vcp::${data.requestId}`,
+                    requestId: data.requestId,
+                    ok: ok !== false
+                })
+            } else {
+                setVCP(data.monitor, data.code, data.value)
+            }
         } else if (data.type === "flushvcp") {
             vcpCache = {}
             monitorReports = {}
