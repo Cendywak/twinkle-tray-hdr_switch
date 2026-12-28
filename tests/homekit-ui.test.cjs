@@ -116,4 +116,35 @@ test('failed actions restore the forget button and other controls', async () => 
   assert.equal(document.nodes.forget.disabled, false)
   assert.equal(document.nodes.toggle.disabled, false)
   assert.equal(document.nodes.message.textContent, 'forget failed')
+  await ui.update()
+  assert.equal(ui.snapshot().actionError, 'forget failed')
+  assert.equal(ui.snapshot().lastError, 'forget failed')
+  assert.equal(document.nodes.message.textContent, 'forget failed')
+})
+
+test('a successful poll clears only poll errors, not a previous action error', async () => {
+  const document = fakeDocument()
+  let pollFail = false
+  const api = {
+    labels: async () => labels,
+    status: async () => {
+      if (pollFail) throw new Error('poll failed')
+      return status()
+    },
+    enable: async () => { throw new Error('enable failed') }
+  }
+  global.Option = class Option {
+    constructor(text, value) { this.text = text; this.value = value; this.disabled = false }
+  }
+  const ui = createPairingUI({ document, api, setIntervalFn: () => 0 })
+  await ui.ready
+  await ui.update(() => api.enable('DISPLAY#MODEL#A', 4))
+  assert.equal(document.nodes.message.textContent, 'enable failed')
+  pollFail = true
+  await ui.update()
+  pollFail = false
+  await ui.update()
+  assert.equal(ui.snapshot().pollError, '')
+  assert.equal(ui.snapshot().actionError, 'enable failed')
+  assert.equal(document.nodes.message.textContent, 'enable failed')
 })

@@ -9,6 +9,7 @@ function filePathFromSenderURL(urlString, platform = process.platform) {
   try { parsed = new URL(urlString) } catch { return null }
   if (parsed.protocol !== 'file:') return null
   if (parsed.username || parsed.password || parsed.search || parsed.hash) return null
+  if (parsed.host || parsed.hostname) return null
   let pathname
   try { pathname = decodeURIComponent(parsed.pathname) } catch { return null }
   if (!pathname) return null

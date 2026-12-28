@@ -232,10 +232,50 @@ test('combined power-off awaits the first VCP write and surfaces worker failure'
     context
   )
   failNext = true
-  assert.equal(await context.turnOffDisplayDDC(target, false, 6, () => true), false)
-  assert.deepEqual(messages.map(m => m.value), [4])
+  assert.equal(await context.turnOffDisplayDDC(target, false, 6, () => true), true)
+  assert.deepEqual(messages.map(m => m.value), [4, 5])
   messages.length = 0
   assert.equal(await context.turnOffDisplayDDC(target, false, 6, () => true), true)
+  assert.deepEqual(messages.map(m => m.value), [4, 5])
+})
+
+test('combined power-off still sends 5 when 4 fails, and succeeds if either write works', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/electron.js'), 'utf8')
+  const ast = require('@babel/parser').parse(source, {sourceType: 'script', allowReturnOutsideFunction: true})
+  const names = ['waitForVCPWrite', 'writePowerVCP', 'turnOffDisplayDDC']
+  const functions = ast.program.body.filter(n => n.type === 'FunctionDeclaration' && names.includes(n.id.name))
+  const messages = []
+  const monitorsEventEmitter = new EventEmitter()
+  const results = { 4: false, 5: true }
+  const context = {
+    settings: {ddcPowerOffValue: 6},
+    waitForMonitorWorkerIdle: async () => {},
+    getVCP: async () => 4,
+    monitorsEventEmitter,
+    monitorsThread: {
+      send: data => {
+        messages.push({...data})
+        queueMicrotask(() => monitorsEventEmitter.emit(`vcp::${data.requestId}`, {ok: results[data.value], requestId: data.requestId}))
+        return Promise.resolve(true)
+      }
+    }
+  }
+  Object.assign(context, { setTimeout, clearTimeout, Promise })
+  require('node:vm').runInNewContext(
+    'let vcpWriteSeq = 0\n' + functions.map(n => source.slice(n.start, n.end)).join('\n'),
+    context
+  )
+  assert.equal(await context.turnOffDisplayDDC(target, false, 6, () => true), true)
+  assert.deepEqual(messages.map(m => m.value), [4, 5])
+  messages.length = 0
+  results[4] = true
+  results[5] = false
+  assert.equal(await context.turnOffDisplayDDC(target, false, 6, () => true), true)
+  assert.deepEqual(messages.map(m => m.value), [4, 5])
+  messages.length = 0
+  results[4] = false
+  results[5] = false
+  assert.equal(await context.turnOffDisplayDDC(target, false, 6, () => true), false)
   assert.deepEqual(messages.map(m => m.value), [4, 5])
 })
 
@@ -310,4 +350,47 @@ test('sleepDisplays resolves only after the delayed off action finishes', async 
   allowed = true
   assert.equal(await context.sleepDisplays('ps', 20, () => true), true)
   assert.deepEqual(calls, [['ps']])
+  context.monitors = {}
+  calls.length = 0
+  assert.equal(await context.sleepDisplays('ddcci', 20, () => true), false)
+  assert.equal(calls.length, 0)
+})
+
+test('startup wait surfaces the Go error after the poll loop sees the accessory exit', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1000 })
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-homekit-start-'))
+  let running = false, exited = false
+  const native = {
+    start(dir) {
+      fs.mkdirSync(dir, {recursive: true})
+      running = true
+      return true
+    },
+    status: () => exited ? {state: 'error', error: 'HAP bind failed'} : {state: running ? 'starting' : 'off'},
+    next() {
+      if (!running) return -1
+      running = false
+      exited = true
+      return -1
+    },
+    stop() { running = false }
+  }
+  const service = controller({
+    directory,
+    monitors: () => ({ a: device('A') }),
+    settings: () => ({ sleepAction: 'ps' }),
+    available: () => true,
+    off: async () => true,
+    sleep: async () => true,
+    translate: key => key,
+    loadNative: () => native
+  })
+  const pending = service.apply('enable', {target, power: 4})
+  await Promise.resolve()
+  t.mock.timers.tick(280)
+  await assert.rejects(pending, /HAP bind failed/)
+  assert.equal(service.status().prefs.enabled, false)
+  assert.equal(fs.existsSync(path.join(directory, 'config.json')), false)
+  await service.stop()
+  fs.rmSync(directory, {recursive: true, force: true})
 })

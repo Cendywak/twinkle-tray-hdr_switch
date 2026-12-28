@@ -113,10 +113,12 @@ function controller({ directory, monitors, settings, off, sleep, available, tran
 
   async function waitUntilReady() {
     for (let n = 0; n < 80; n++) {
-      if (!timer || !lib) throw new Error(t('STOPPING'))
+      if (!lib) throw new Error(t('STOPPING'))
       const info = lib.status()
       if (info.state === 'error') throw new Error(info.error || t('FAILED'))
       if (info.state === 'ready' || info.state === 'paired') return
+      // The 280ms poll can clear timer after Go exits; surface that status first.
+      if (!timer) throw new Error(info.error || t('STOPPING'))
       await wait(50)
     }
     throw new Error(t('FAILED'))

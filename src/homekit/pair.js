@@ -4,7 +4,8 @@ function createPairingUI({ document, api, setIntervalFn = setInterval } = {}) {
   const el = id => document.getElementById(id)
   const target = el('target'), power = el('power'), toggle = el('toggle')
   const message = el('message')
-  let current, labels, working = false, previous = '', lastError = '', lastCode = ''
+  let current, labels, working = false, previous = '', pollError = '', actionError = '', lastCode = ''
+  const lastError = () => actionError || pollError
 
   function recoverControls() {
     instructions()
@@ -85,10 +86,10 @@ function createPairingUI({ document, api, setIntervalFn = setInterval } = {}) {
       el('desc').textContent = copy[1]
     }
     const offline = p.enabled && p.target !== 'tray' && !data.choices.some(m => m.id === p.target)
-    message.textContent = lastError || (offline ? labels.OFFLINE :
+    message.textContent = lastError() || (offline ? labels.OFFLINE :
       data.last ? new Date(data.last.at).toLocaleTimeString() + '  ·  ' + data.last.text :
       p.enabled ? labels.DISABLE_FIRST : labels.TRUST)
-    message.classList.toggle('warn', !!(lastError || offline || data.last?.failed))
+    message.classList.toggle('warn', !!(lastError() || offline || data.last?.failed))
   }
 
   async function update(task) {
@@ -97,7 +98,8 @@ function createPairingUI({ document, api, setIntervalFn = setInterval } = {}) {
     if (task) {
       instructions()
       el('forget').disabled = true
-      lastError = ''
+      actionError = ''
+      pollError = ''
     }
     try {
       if (!labels) {
@@ -108,13 +110,14 @@ function createPairingUI({ document, api, setIntervalFn = setInterval } = {}) {
       }
       const next = await (task ? task() : api.status())
       working = false
-      // A later successful poll means the earlier IPC/status error is stale.
-      if (!task) lastError = ''
+      // A later successful poll only clears a stale poll/IPC error.
+      if (!task) pollError = ''
       render(next)
     } catch (err) {
       working = false
-      lastError = err.message
-      message.textContent = lastError
+      if (task) actionError = err.message
+      else pollError = err.message
+      message.textContent = lastError()
       message.classList.add('warn')
       recoverControls()
     }
@@ -128,7 +131,7 @@ function createPairingUI({ document, api, setIntervalFn = setInterval } = {}) {
   return {
     update,
     ready,
-    snapshot: () => ({ working, lastError, current })
+    snapshot: () => ({ working, lastError: lastError(), pollError, actionError, current })
   }
 }
 

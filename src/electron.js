@@ -3577,8 +3577,8 @@ function sleepDisplays(mode = "ps", delayMS = 333, canSend = () => true) {
           }
           let attempted = false, ok = true
           if (mode === "ddcci" || mode === "ps_ddcci") {
-            attempted = true
             for (let monitorID in monitors) {
+              attempted = true
               const monitor = monitors[monitorID]
               const sent = await turnOffDisplayDDC(monitor.hwid.join("#"), false, undefined, canSend)
               if (!sent) ok = false
@@ -3625,13 +3625,13 @@ async function turnOffDisplayDDC(hwid, toggle = false, powerOverride, canSend = 
         return true
       }
     }
-    if (offVal === 4 || offVal === 6) {
-      const sent = await writePowerVCP(hwid, 4)
-      if (offVal === 4) return sent
-      if (!sent) return false
-    }
-    if (offVal === 5 || offVal === 6) {
-      return await writePowerVCP(hwid, 5)
+    if (offVal === 4) return await writePowerVCP(hwid, 4)
+    if (offVal === 5) return await writePowerVCP(hwid, 5)
+    if (offVal === 6) {
+      // Combined mode is a fallback: some panels accept only 4 or only 5.
+      const sent4 = await writePowerVCP(hwid, 4)
+      const sent5 = await writePowerVCP(hwid, 5)
+      return sent4 || sent5
     }
     return false
   } catch (e) {
