@@ -10,29 +10,35 @@ const { findLicense } = require('../resources/build-homekit')
 const target = 'DISPLAY#MODEL#A'
 const device = id => ({id, type: 'ddcci', name: 'Display', hwid: ['DISPLAY', 'MODEL', id]})
 
-function fixture(t) {
-  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1000 })
+const flush = () => new Promise(resolve => setImmediate(resolve))
+
+function fixture(t, controls = {}) {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 1000 })
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-homekit-'))
   const state = {
     displays: { a: device('A'), b: device('B') },
     settings: { sleepAction: 'ps', names: { A: 'Desk' } },
-    ready: true, off: [], sleep: [], loads: 0, sleepOK: true, startOK: true
+    ready: true, off: [], sleep: [], loads: 0, sleepOK: true, startOK: true,
+    running: false, starting: false, polls: 0
   }
-  let running = false, pending = 0
+  let pending = 0
   const native = {
     start(dir) {
       fs.mkdirSync(dir, {recursive: true})
       if (!state.startOK) return false
-      return running = true
+      return state.running = true
     },
-    status: () => ({state: running ? 'ready' : 'off'}),
+    status() {
+      state.polls++
+      return {state: state.running ? (state.starting ? 'starting' : 'ready') : 'off'}
+    },
     next() {
-      if (!running) return -1
+      if (!state.running) return -1
       const event = pending
       pending = 0
       return event
     },
-    stop() { running = false }
+    stop() { state.running = false }
   }
   const make = () => controller({
     directory,
@@ -42,13 +48,14 @@ function fixture(t) {
     off: (...args) => { state.off.push(args); return true },
     sleep: (...args) => { state.sleep.push(args); return state.sleepOK },
     translate: key => key,
-    loadNative: () => { state.loads++; return native }
+    loadNative: () => { state.loads++; return native },
+    ...controls
   })
   const service = make()
   const press = async (remaining = 3000) => {
     pending = remaining
     t.mock.timers.tick(300)
-    for (let n = 0; n < 8; n++) await Promise.resolve()
+    await flush()
   }
   t.after(async () => {
     await service.stop()
@@ -149,12 +156,147 @@ test('all displays requires an explicit tray choice and a supported off action',
   assert.equal(state.off.length, 0)
 })
 
-// Run the main-process DDC implementation with only its hardware/IPC boundary mocked.
-test('HomeKit sends VCP 0xD6 off values only, preserving the local toggle and combined mode', async () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/electron.js'), 'utf8')
+// Exercise the production functions without starting Electron or opening hardware.
+function loadFunctions(file, names, context, globals = '') {
+  const source = fs.readFileSync(path.join(__dirname, '../src', file), 'utf8')
   const ast = require('@babel/parser').parse(source, {sourceType: 'script', allowReturnOutsideFunction: true})
-  const names = ['waitForVCPWrite', 'writePowerVCP', 'turnOffDisplayDDC']
   const functions = ast.program.body.filter(n => n.type === 'FunctionDeclaration' && names.includes(n.id.name))
+  assert.equal(functions.length, names.length)
+  Object.assign(context, { Date, setTimeout, clearTimeout, Promise })
+  require('node:vm').runInNewContext(globals + '\n' + functions.map(n => source.slice(n.start, n.end)).join('\n'), context)
+  return context
+}
+
+function loadDisplayControls(context) {
+  return loadFunctions('electron.js', ['waitForVCPWrite', 'writePowerVCP', 'turnOffDisplayDDC', 'sleepDisplays'],
+    context, 'let sleepTimeout, sleepPending, vcpWriteSeq = 0')
+}
+
+// Keep the IPC boundary under test control so a request can be delayed in flight.
+function displayFixture(t) {
+  const { service, state, press } = fixture(t, {
+    off: (...args) => main.turnOffDisplayDDC(...args),
+    sleep: (...args) => main.sleepDisplays(...args)
+  })
+  const messages = []
+  const events = new EventEmitter()
+  const main = loadDisplayControls({
+    settings: state.settings, monitors: { a: device('A') },
+    waitForMonitorWorkerIdle: async () => {},
+    monitorsEventEmitter: events,
+    monitorsThread: { send(data) { messages.push(structuredClone(data)); return true } }
+  })
+  const tick = async ms => { t.mock.timers.tick(ms); await flush() }
+  return { service, press, main, events, messages, tick }
+}
+
+for (const reason of ['expiry', 'disable', 'tray action change']) {
+  test('combined mode skips the second write after ' + reason, async t => {
+    const { service, press, main, events, messages, tick } = displayFixture(t)
+    Object.assign(main.settings, {sleepAction: 'ddcci', ddcPowerOffValue: 6})
+    await service.apply('enable', {target: 'tray', power: 4})
+    await press(200)
+    await tick(100)
+    assert.deepEqual(messages.map(m => m.value), [4])
+    if (reason === 'expiry') await tick(100)
+    if (reason === 'disable') await service.apply('disable')
+    if (reason === 'tray action change') main.settings.sleepAction = 'none'
+    events.emit('vcp::' + messages[0].requestId, {ok: false})
+    await flush()
+    assert.deepEqual(messages.map(m => m.value), [4])
+    if (reason === 'disable') assert.equal(service.status().last, null)
+    else assert.equal(service.status().last.failed, true)
+  })
+}
+
+test('a queued fallback is rechecked when a monitor refresh finishes', async t => {
+  const { service, press, main, events, messages, tick } = displayFixture(t)
+  Object.assign(main.settings, {sleepAction: 'ddcci', ddcPowerOffValue: 6})
+  const source = fs.readFileSync(path.join(__dirname, '../src/electron.js'), 'utf8')
+  const queue = source.slice(source.indexOf('const monitorCommandsThatMutateWorkerState'), source.indexOf('let monitorsThreadReal'))
+  const worker = {
+    monitorsThreadReal: {connected: true, exitCode: null, send: main.monitorsThread.send},
+    monitorsThreadReady: true, isRefreshing: false, activeCapabilitiesEnrichmentPromise: null,
+    queuedRefreshPromise: null, monitorRefreshGeneration: 1
+  }
+  main.monitorsThread = require('node:vm').runInNewContext(queue + '\nmonitorsThread', worker)
+  await service.apply('enable', {target: 'tray', power: 4})
+  await press(500)
+  await tick(100)
+  assert.equal(messages[0].expiresAt, Date.now() + 400)
+  worker.isRefreshing = true
+  events.emit('vcp::' + messages[0].requestId, {ok: false})
+  await flush()
+  assert.deepEqual(messages.map(m => m.value), [4])
+  await service.apply('disable')
+  worker.isRefreshing = false
+  await worker.flushQueuedMonitorCommands()
+  await flush()
+  assert.deepEqual(messages.map(m => m.value), [4])
+  assert.deepEqual(events.eventNames(), [])
+})
+
+test('the worker enforces the original press deadline after queue and busy waits', async t => {
+  const { service, press, main, events, messages, tick } = displayFixture(t)
+  const writes = []
+  const worker = loadFunctions('Monitors.js',
+    ['handleMonitorMessage', 'setVCP', 'isDDCBlocked', 'getDDCBlockedKeys', 'vcpStr'], {
+      monitors: main.monitors, settings: main.settings, busyLevel: 0, vcpCache: {},
+      process: { send(reply) { events.emit(reply.type, reply) } },
+      ddcci: { _setVCP(id, code, value) { writes.push(value) } },
+      wait: ms => new Promise(resolve => setTimeout(resolve, ms))
+    })
+  await service.apply('enable', {target, power: 4})
+  await press(200)
+  await tick(199)
+  await worker.handleMonitorMessage(messages.shift())
+  await flush()
+  assert.deepEqual(writes, [4])
+  assert.equal(service.status().last.text, 'SENT')
+
+  await press(200)
+  await tick(4001)
+  assert.equal(service.status().last.failed, true)
+  await worker.handleMonitorMessage(messages.shift())
+  assert.deepEqual(writes, [4])
+
+  await press(100)
+  worker.busyLevel = 1
+  const pending = worker.handleMonitorMessage(messages.shift())
+  worker.busyLevel = 0
+  await tick(100)
+  await pending
+  assert.equal(service.status().last.failed, true)
+  assert.deepEqual(writes, [4])
+
+  // A local tray write does not inherit a previous HomeKit deadline.
+  await worker.handleMonitorMessage({type: 'vcp', monitor: target, code: 0xD6, value: 5, requestId: 'local'})
+  assert.deepEqual(writes, [4, 5])
+})
+
+test('software display-off waits for PowerShell and checks PostMessage', async t => {
+  const { service, press, main, tick } = displayFixture(t)
+  let complete
+  main.exec = (command, options, callback) => { complete = callback }
+  await service.apply('enable', {target: 'tray', power: 4})
+  for (const [error, stdout, expected] of [
+    [new Error('PowerShell failed'), '1', 'NOT_READY'],
+    [null, '0\r\n', 'NOT_READY'],
+    [null, '', 'NOT_READY'],
+    [null, '1\r\n', 'SENT']
+  ]) {
+    const previous = service.status().last
+    complete = null
+    await press()
+    await tick(100)
+    assert.equal(service.status().last, previous)
+    complete(error, stdout)
+    await flush()
+    assert.equal(service.status().last.text, expected)
+  }
+})
+
+test('HomeKit sends VCP 0xD6 off values only, preserving the local toggle and combined mode', async () => {
   const messages = []
   let reads = 0
   const monitorsEventEmitter = new EventEmitter()
@@ -162,7 +304,6 @@ test('HomeKit sends VCP 0xD6 off values only, preserving the local toggle and co
     settings: {ddcPowerOffValue: 6},
     waitForMonitorWorkerIdle: async () => {},
     getVCP: async () => { reads++; return 4 },
-    vcpWriteSeq: 0,
     monitorsEventEmitter,
     monitorsThread: {
       send: data => {
@@ -172,11 +313,7 @@ test('HomeKit sends VCP 0xD6 off values only, preserving the local toggle and co
       }
     }
   }
-  Object.assign(context, { setTimeout, clearTimeout, Promise })
-  require('node:vm').runInNewContext(
-    'let vcpWriteSeq = 0\n' + functions.map(n => source.slice(n.start, n.end)).join('\n'),
-    context
-  )
+  loadDisplayControls(context)
   const off = context.turnOffDisplayDDC
   for (const value of [4, 5]) {
     assert.equal(await off(target, false, value, () => true), true)
@@ -204,10 +341,6 @@ test('HomeKit sends VCP 0xD6 off values only, preserving the local toggle and co
 })
 
 test('combined power-off awaits the first VCP write and surfaces worker failure', async () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/electron.js'), 'utf8')
-  const ast = require('@babel/parser').parse(source, {sourceType: 'script', allowReturnOutsideFunction: true})
-  const names = ['waitForVCPWrite', 'writePowerVCP', 'turnOffDisplayDDC']
-  const functions = ast.program.body.filter(n => n.type === 'FunctionDeclaration' && names.includes(n.id.name))
   const messages = []
   const monitorsEventEmitter = new EventEmitter()
   let failNext = false
@@ -226,11 +359,7 @@ test('combined power-off awaits the first VCP write and surfaces worker failure'
       }
     }
   }
-  Object.assign(context, { setTimeout, clearTimeout, Promise })
-  require('node:vm').runInNewContext(
-    'let vcpWriteSeq = 0\n' + functions.map(n => source.slice(n.start, n.end)).join('\n'),
-    context
-  )
+  loadDisplayControls(context)
   failNext = true
   assert.equal(await context.turnOffDisplayDDC(target, false, 6, () => true), true)
   assert.deepEqual(messages.map(m => m.value), [4, 5])
@@ -240,10 +369,6 @@ test('combined power-off awaits the first VCP write and surfaces worker failure'
 })
 
 test('combined power-off still sends 5 when 4 fails, and succeeds if either write works', async () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/electron.js'), 'utf8')
-  const ast = require('@babel/parser').parse(source, {sourceType: 'script', allowReturnOutsideFunction: true})
-  const names = ['waitForVCPWrite', 'writePowerVCP', 'turnOffDisplayDDC']
-  const functions = ast.program.body.filter(n => n.type === 'FunctionDeclaration' && names.includes(n.id.name))
   const messages = []
   const monitorsEventEmitter = new EventEmitter()
   const results = { 4: false, 5: true }
@@ -260,11 +385,7 @@ test('combined power-off still sends 5 when 4 fails, and succeeds if either writ
       }
     }
   }
-  Object.assign(context, { setTimeout, clearTimeout, Promise })
-  require('node:vm').runInNewContext(
-    'let vcpWriteSeq = 0\n' + functions.map(n => source.slice(n.start, n.end)).join('\n'),
-    context
-  )
+  loadDisplayControls(context)
   assert.equal(await context.turnOffDisplayDDC(target, false, 6, () => true), true)
   assert.deepEqual(messages.map(m => m.value), [4, 5])
   messages.length = 0
@@ -315,6 +436,59 @@ test('enable persists only after the accessory actually starts', async t => {
   assert.deepEqual(accessoryIdentity(directory), identity)
 })
 
+test('failed config write after native startup rolls back and allows retry', async t => {
+  const { service, state, directory, press } = fixture(t)
+  await service.apply('enable', {target, power: 4})
+  await service.apply('disable')
+  const previous = service.status().prefs
+  const temp = path.join(directory, 'config.json.tmp')
+  fs.mkdirSync(temp) // The identity and native start succeed, only the config write fails.
+  await assert.rejects(service.apply('enable', {target, power: 5}), {path: temp})
+  assert.equal(state.running, false)
+  assert.equal(service.active(), false)
+  assert.deepEqual(service.status().prefs, previous)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, 'config.json'))), previous)
+  await press()
+  assert.equal(state.off.length, 0)
+  fs.rmdirSync(temp)
+  await service.apply('enable', {target, power: 5})
+  assert.equal(service.status().prefs.power, 5)
+  assert.equal(service.active(), true)
+})
+
+for (const action of ['disable', 'forget']) {
+  test(action + ' cancels a pending restore without a late startup error', async t => {
+    const { service, state, directory } = fixture(t)
+    fs.writeFileSync(path.join(directory, 'config.json'), JSON.stringify({enabled: true, target, power: 4}))
+    state.starting = true
+    service.restore()
+    assert.equal(service.status().state, 'starting')
+    await service.apply(action)
+    assert.equal(service.status().state, 'off')
+    t.mock.timers.tick(50)
+    await flush()
+    assert.equal(service.status().state, 'off')
+    assert.equal(service.status().prefs.enabled, false)
+    assert.equal(service.active(), false)
+  })
+}
+
+test('a cancelled restore cannot poll a replacement session', async t => {
+  const { service, state, directory } = fixture(t)
+  fs.writeFileSync(path.join(directory, 'config.json'), JSON.stringify({enabled: true, target, power: 4}))
+  state.starting = true
+  service.restore()
+  await service.apply('disable')
+  state.starting = false
+  await service.apply('enable', {target, power: 5})
+  const polls = state.polls
+  t.mock.timers.tick(50)
+  await flush()
+  assert.equal(state.polls, polls)
+  assert.equal(service.status().state, 'ready')
+  assert.equal(service.status().prefs.power, 5)
+})
+
 test('license collection accepts common Go module license filenames', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-license-'))
   fs.writeFileSync(path.join(directory, 'COPYING.LESSER'), 'lgpl')
@@ -326,22 +500,13 @@ test('license collection accepts common Go module license filenames', () => {
 })
 
 test('sleepDisplays resolves only after the delayed off action finishes', async () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/electron.js'), 'utf8')
-  const ast = require('@babel/parser').parse(source, {sourceType: 'script', allowReturnOutsideFunction: true})
-  const fn = ast.program.body.find(n => n.type === 'FunctionDeclaration' && n.id.name === 'sleepDisplays')
   const calls = []
   const context = {
-    sleepTimeout: undefined,
-    sleepPending: undefined,
     monitors: { a: { hwid: ['DISPLAY', 'MODEL', 'A'] } },
     turnOffDisplayDDC: async (...args) => { calls.push(args); return true },
-    exec: () => { calls.push(['ps']) }
+    exec: (cmd, opts, done) => { calls.push(['ps']); done(null, '1\r\n') }
   }
-  Object.assign(context, { setTimeout, clearTimeout, Promise })
-  require('node:vm').runInNewContext(
-    'let sleepTimeout, sleepPending\n' + source.slice(fn.start, fn.end),
-    context
-  )
+  loadFunctions('electron.js', ['sleepDisplays'], context, 'let sleepTimeout, sleepPending')
   let allowed = true
   const pending = context.sleepDisplays('ddcci', 20, () => allowed)
   allowed = false

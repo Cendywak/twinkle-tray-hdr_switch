@@ -265,7 +265,7 @@ async function handleMonitorMessage(data) {
             localization = data.localization
         } else if (data.type === "vcp") {
             if (data.requestId != null) {
-                const ok = await setVCP(data.monitor, data.code, data.value)
+                const ok = await setVCP(data.monitor, data.code, data.value, data.expiresAt)
                 process.send({
                     type: `vcp::${data.requestId}`,
                     requestId: data.requestId,
@@ -1909,9 +1909,14 @@ function getMonitorInputs(monitor, currentInput) {
     return ddcci.getMonitorInputs(monitor, currentInput)
 }
 
-async function setVCP(monitor, code, value) {
+async function setVCP(monitor, code, value, expiresAt) {
     if(isDDCBlocked(monitor)) return false;
-    if(busyLevel > 0) while(busyLevel > 0) { await wait(100) } // Wait until no longer busy
+    // The request may have expired in the IPC queue or while the worker was busy.
+    while (busyLevel > 0) {
+        if (expiresAt != null && Date.now() >= expiresAt) return false
+        await wait(100)
+    }
+    if (expiresAt != null && Date.now() >= expiresAt) return false
     try {
         const vcpString = vcpStr(code)
         let result = ddcci._setVCP(monitor, code, (value * 1))

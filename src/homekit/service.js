@@ -71,6 +71,7 @@ function controller({ directory, monitors, settings, off, sleep, available, tran
   const connected = target => list().some(m => m.id === target)
   let prefs = { enabled: false, target: '', power: 4 }
   let lib, timer, error = '', last = null, busy = false
+  let generation = 0
 
   function valid(p) {
     return typeof p?.enabled === 'boolean' && typeof p.target === 'string' &&
@@ -90,19 +91,19 @@ function controller({ directory, monitors, settings, off, sleep, available, tran
     const request = prefs
     const {target, power} = request
     const budget = Math.max(0, Math.min(pressBudgetMS, Number(remaining) || 0))
-    const expires = Date.now() + budget
-    const validRequest = () => prefs === request && !!timer && available() && Date.now() < expires
+    const expiresAt = Date.now() + budget
+    const validRequest = () => prefs === request && !!timer && available() && Date.now() < expiresAt
     try {
       if (!available() || budget <= 0) throw new Error(t('NOT_READY'))
       if (target === 'tray') {
         const mode = settings().sleepAction
         if (!trayActions.includes(mode)) throw new Error(t('TRAY_DISABLED'))
-        const sent = await sleep(mode, 100, () => validRequest() && settings().sleepAction === mode)
+        const sent = await sleep(mode, 100, () => validRequest() && settings().sleepAction === mode, expiresAt)
         if (!sent) throw new Error(t('NOT_READY'))
       } else {
         if (!connected(target)) throw new Error(t('OFFLINE'))
         // A true HomeKit write is a button press. Never call the power toggle.
-        const sent = await off(target, false, power, () => validRequest() && connected(target))
+        const sent = await off(target, false, power, () => validRequest() && connected(target), expiresAt)
         if (!sent) throw new Error(t('NOT_READY'))
       }
       if (prefs === request) last = { at: Date.now(), text: t('SENT') }
@@ -111,12 +112,13 @@ function controller({ directory, monitors, settings, off, sleep, available, tran
     }
   }
 
-  async function waitUntilReady() {
+  async function waitUntilReady(run) {
     for (let n = 0; n < 80; n++) {
-      if (!lib) throw new Error(t('STOPPING'))
+      // A disable or reset can cancel an automatic restore between polls.
+      if (run !== generation) return false
       const info = lib.status()
       if (info.state === 'error') throw new Error(info.error || t('FAILED'))
-      if (info.state === 'ready' || info.state === 'paired') return
+      if (info.state === 'ready' || info.state === 'paired') return true
       // The 280ms poll can clear timer after Go exits; surface that status first.
       if (!timer) throw new Error(info.error || t('STOPPING'))
       await wait(50)
@@ -126,7 +128,8 @@ function controller({ directory, monitors, settings, off, sleep, available, tran
 
   async function start() {
     error = ''
-    if (!prefs.enabled || timer) return true
+    if (timer) return true
+    const run = ++generation
     try {
       lib ||= loadNative()
       const identity = accessoryIdentity(directory)
@@ -137,20 +140,19 @@ function controller({ directory, monitors, settings, off, sleep, available, tran
         if (event > 0) void press(event)
       }, 280)
       timer.unref()
-      await waitUntilReady()
-      return true
+      return await waitUntilReady(run)
     } catch (e) {
-      error = String(e.message || e)
-      try { await stop() } catch {}
-      error = String(e.message || e)
+      if (run !== generation) return false
+      try { await stop(String(e.message || e)) } catch {}
       return false
     }
   }
 
-  async function stop() {
+  async function stop(reason = '') {
+    generation++
     clearInterval(timer)
     timer = null
-    error = ''
+    error = reason
     if (!lib) return
     lib.stop()
     for (let n = 0; n < 90; n++) {
@@ -166,7 +168,7 @@ function controller({ directory, monitors, settings, off, sleep, available, tran
       const saved = JSON.parse(fs.readFileSync(record, 'utf8'))
       if (!valid(saved)) throw new Error(t('INVALID'))
       prefs = saved
-      void start()
+      if (saved.enabled) void start()
     } catch (e) { error = String(e.message || e) }
   }
 
@@ -181,14 +183,16 @@ function controller({ directory, monitors, settings, off, sleep, available, tran
         if (target === 'tray' && !trayActions.includes(settings().sleepAction)) throw new Error(t('TRAY_DISABLED'))
         const next = {enabled: true, target, power}
         if (!valid(next)) throw new Error(t('INVALID'))
-        const previous = prefs
-        prefs = next
-        last = null
-        if (!await start()) {
-          prefs = previous
-          throw new Error(error || t('FAILED'))
+        if (!await start()) throw new Error(error || t('FAILED'))
+        // persist publishes the new preferences only after the atomic rename.
+        // Never leave an accessory listening when the enable action failed.
+        try {
+          persist(next)
+        } catch (e) {
+          await stop()
+          throw e
         }
-        persist(prefs)
+        last = null
       } else if (action === 'disable' || action === 'forget') {
         // Stop even if writing the preference fails (e.g. disk full).
         try { persist({...prefs, enabled: false}) } finally { await stop() }
