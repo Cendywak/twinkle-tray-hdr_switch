@@ -1,6 +1,19 @@
 name: CI Build
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (must start with v). Leave empty to use v<package.json version> when that tag and release are unused."
+        required: false
+        default: ""
+        type: string
+
+# Least privilege: jobs can read the repo. Only the publish job gets contents: write.
+permissions:
+  contents: read
 
 env:
  BRANCH_NAME: ${{ github.head_ref || github.ref_name }} 
@@ -44,6 +57,9 @@ jobs:
   build:
     name: Build all
     runs-on: windows-2025
+    outputs:
+      version: ${{ steps.info.outputs.version }}
+      artifact-name: twinkle-tray-exe-${{ steps.info.outputs.version }}-${{ github.sha }}
 
     steps:
       - uses: actions/checkout@v6
@@ -107,7 +123,7 @@ jobs:
         if: ${{ env.BRANCH_NAME == 'master' || env.BRANCH_NAME == 'ci-test' }}
         run: npm exec electron-builder -- --arm64 --win appx --config.extraMetadata.versionBuild="${{ steps.info.outputs.version }}+${{ github.sha }}" --config.extraMetadata.version=${{ steps.date.outputs.time }} --config.extraMetadata.name=twinkle-tray-appx --config.win.artifactName="Twinkle.Tray.v${{ steps.info.outputs.version }}-store-arm64.appx" --config.npmRebuild=false --publish="never"
         env:
-            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
             
       - uses: actions/upload-artifact@v7
         name: Upload ARM64 AppX
@@ -115,3 +131,103 @@ jobs:
         with:
           name: twinkle-tray-appx-arm64-${{ steps.info.outputs.version }}-${{ github.sha }}
           path: dist/*-store-arm64.appx
+
+  # This repository is a fork of xanderfrangos/twinkle-tray, so repository.fork is
+  # true even here. Guard publishing by canonical repo name, skip pull requests,
+  # and refuse to publish from any other fork of this project.
+  publish:
+    name: Publish Windows installer
+    needs: [test, build]
+    if: >-
+      github.repository == 'Cendywak/twinkle-tray-hdr_switch'
+      && github.event_name != 'pull_request'
+      && (
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        || (
+          github.event_name == 'workflow_dispatch'
+          && (
+            github.ref == 'refs/heads/master'
+            || startsWith(github.ref, 'refs/tags/v')
+          )
+        )
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Win32 installer
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: dist
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${INPUT_TAG}"
+            if [[ -z "${TAG}" ]]; then
+              TAG="v${VERSION}"
+            fi
+          else
+            echo "Publishing is only supported for version tags or manual workflow runs."
+            exit 1
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Release tag must start with v and use only letters, numbers, dots, underscores, or hyphens: ${TAG}"
+            exit 1
+          fi
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists. Refusing to replace or delete it."
+            exit 1
+          fi
+
+          if TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha 2>/dev/null)"; then
+            if [[ "${TAG_SHA}" != "${GITHUB_SHA}" ]]; then
+              echo "Tag ${TAG} already points at ${TAG_SHA}, not the commit being built (${GITHUB_SHA})."
+              echo "Choose a new unused tag, for example v${VERSION}-homekit1."
+              exit 1
+            fi
+          fi
+
+          shopt -s nullglob
+          exes=(dist/*.exe)
+          if [[ "${#exes[@]}" -ne 1 ]]; then
+            echo "Expected exactly one Windows installer .exe in the build artifact."
+            ls -la dist || true
+            exit 1
+          fi
+
+          ASSET="Twinkle.Tray.${TAG}.exe"
+          mv "${exes[0]}" "${ASSET}"
+
+          NOTES="Windows x64 安装包，可直接下载下方的 .exe。版本：${VERSION}。提交：${GITHUB_SHA}。这是基于 Twinkle Tray 的个人修改版，安装包没有数字签名。Windows 可能会弹出 SmartScreen 警告，点“更多信息”，再点“仍要运行”即可。"
+
+          CREATE_ARGS=(
+            "${TAG}"
+            "${ASSET}"
+            --repo "${GITHUB_REPOSITORY}"
+            --target "${GITHUB_SHA}"
+            --title "Twinkle Tray ${TAG#v}"
+            --notes "${NOTES}"
+          )
+
+          VERSION_LC="${VERSION,,}"
+          TAG_LC="${TAG,,}"
+          if [[ "${VERSION_LC}" == *beta* || "${TAG_LC}" == *beta* || "${VERSION_LC}" == *alpha* || "${TAG_LC}" == *alpha* || "${VERSION_LC}" == *preview* || "${TAG_LC}" == *preview* || "${VERSION_LC}" =~ (^|[^a-z])rc[0-9] || "${TAG_LC}" =~ (^|[^a-z.-])rc[0-9] ]]; then
+            CREATE_ARGS+=(--prerelease)
+            echo "Marking ${TAG} as a prerelease because the version or tag looks like a beta/prerelease."
+          fi
+
+          gh release create "${CREATE_ARGS[@]}"
+          echo "Published ${ASSET} to https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
